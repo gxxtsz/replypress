@@ -214,6 +214,65 @@ test('导出表格里带点状下划线的术语，保留可搜索的单元格�
   }
 });
 
+test('将显示为段落的运算符表恢复为可搜索的 PDF 表格', { timeout: 30000 }, async () => {
+  const chat = await openChat();
+  let print;
+  try {
+    const body = chat.locator('#second .markdown');
+    await body.evaluate(node => {
+      node.innerHTML = [
+        '<h2>7.2 运算符体系</h2>',
+        '<p>| 类别 | 运算符 |',
+        '|---|---|',
+        '| 算术运算 | <code>+ - * / %</code> |',
+        '| 三路比较 | <code>&lt;=&gt;</code> |',
+        '| 逻辑运算 | <code>&amp;&amp; || !</code> |',
+        '| 位运算 | <code>&amp; \\| ^ ~ &lt;&lt; &gt;&gt;</code> |</p>',
+        '<p>| 对齐列 | 说明 |<br>\n| :---: | ---: |<br>\n' +
+          '| <strong>居中</strong> | <a href="https://example.com/align">右对齐</a> \\| 补充 |</p>',
+        '<p>| 未完成表头 | 正文 |\n| --- | --- |\n| 缺一列 |</p>',
+        '<pre><code>| 代码示例 | 保留字面语法 |\n| --- | --- |\n| 原样输出 | 分隔符 |</code></pre>'
+      ].join('\n');
+    });
+    assert.equal(await body.locator('table').count(), 0);
+
+    print = await openPrint(chat.locator('#second ' + control));
+    const answer = print.locator('#answer');
+    const tables = answer.locator('table');
+    assert.equal(await tables.count(), 2);
+    const operators = tables.first();
+    assert.deepEqual(await operators.locator('thead th[scope="col"]').allTextContents(), ['类别', '运算符']);
+    assert.deepEqual(await operators.locator('tbody td code').allTextContents(), [
+      '+ - * / %', '<=>', '&& || !', '& | ^ ~ << >>'
+    ]);
+    const aligned = tables.nth(1);
+    assert.equal(await aligned.locator('tbody td').first().evaluate(cell => getComputedStyle(cell).textAlign), 'center');
+    assert.equal(await aligned.locator('tbody td').last().evaluate(cell => getComputedStyle(cell).textAlign), 'right');
+    assert.equal(await aligned.locator('tbody td').last().textContent(), '右对齐 | 补充');
+    assert.equal(await aligned.locator('strong').textContent(), '居中');
+    assert.equal(await aligned.locator('a').getAttribute('href'), 'https://example.com/align');
+    assert.match(await answer.locator('p').filter({ hasText: '缺一列' }).textContent(), /\| 缺一列 \|/);
+    assert.match(await answer.locator('pre code').textContent(), /\| 代码示例 \| 保留字面语法 \|/);
+
+    const loading = await savePdf(print, '7.2 运算符体系.pdf');
+    try {
+      const pdf = await loading.promise;
+      const page = await pdf.getPage(1);
+      const structure = await page.getStructTree();
+      const { items } = await page.getTextContent();
+      const text = items.map(item => item.str || '').join('');
+      assert.match(JSON.stringify(structure), /"role":"Table"/);
+      assert.match(text, /逻辑运算\s*&&\s*\|\|\s*!/);
+      assert.match(text, /位运算\s*&\s*\|\s*\^\s*~\s*<<\s*>>/);
+    } finally {
+      await loading.destroy();
+    }
+  } finally {
+    await print?.close();
+    await chat.close();
+  }
+});
+
 test('保留内嵌 SVG 的矢量和比例，打印高度溢出时重新排成一页', { timeout: 45000 }, async () => {
   const chat = await openChat();
   let print;

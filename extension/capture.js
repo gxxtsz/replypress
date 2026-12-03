@@ -146,6 +146,81 @@ globalThis.ReplyPressCapture = (() => {
     return Object.keys(attrs).length ? { tag, attrs, children } : { tag, children };
   }
 
+  function* pipeTableParts(children) {
+    let afterBreak = false;
+    for (const child of children) {
+      if (typeof child !== 'string') {
+        afterBreak = child.tag === 'br';
+        yield afterBreak ? '\n' : child;
+        continue;
+      }
+      const text = afterBreak ? child.replace(/^[ \t]*(?:\r\n?|\n)/, '') : child;
+      afterBreak = false;
+      for (const [part] of text.matchAll(/\\\||\r\n?|\n|\||[^\\|\r\n]+|\\/g)) {
+        yield part.startsWith('\r') ? '\n' : part;
+      }
+    }
+  }
+
+  function parsePipeTable(children) {
+    const lines = [[[]]];
+    let cells = lines[0];
+    let separators = 0;
+    // 只拆分段落里的文本，行内代码和链接等节点直接进入所在单元格。
+    for (const part of pipeTableParts(children)) {
+      if (part === '|') {
+        cells.push([]);
+      } else if (part === '\n') {
+        cells = [[]];
+        lines.push(cells);
+      } else {
+        const cell = cells.at(-1);
+        const value = part === '\\|' ? '|' : part;
+        if (typeof value === 'string' && typeof cell.at(-1) === 'string') cell[cell.length - 1] += value;
+        else cell.push(value);
+        continue;
+      }
+      if (++separators > model.limits.nodes) return null;
+    }
+
+    const isBlank = cell => cell.every(part => typeof part === 'string' && !part.trim());
+    const nonEmptyLine = line => line.length > 1 || !isBlank(line[0]);
+    const first = lines.findIndex(nonEmptyLine);
+    const last = lines.findLastIndex(nonEmptyLine);
+    if (first < 0 || last - first < 2) return null;
+    const tableLines = lines.slice(first, last + 1);
+    const width = tableLines[0].length;
+    // 整段必须有完整的表头、分隔行和等宽数据行，两侧都用竖线包围。
+    if (width < 3 || tableLines.some(line => line.length !== width || !isBlank(line[0]) || !isBlank(line.at(-1)))) {
+      return null;
+    }
+    const [header, delimiter, ...body] = tableLines.map(line => line.slice(1, -1));
+    const markers = delimiter.map(cell => cell.length === 1 && typeof cell[0] === 'string' ? cell[0].trim() : '');
+    if (markers.some(marker => !/^:?-+:?$/.test(marker))) return null;
+    const alignments = markers.map(marker => {
+      const left = marker.startsWith(':');
+      if (marker.endsWith(':')) return left ? 'center' : 'right';
+      return left ? 'left' : '';
+    });
+    return { rows: [header, ...body], alignments };
+  }
+
+  function unescapeCodePipes(node, inCode = false) {
+    if (typeof node === 'string') return inCode ? node.replace(/\\\|/g, '|') : node;
+    const code = inCode || node.tag === 'code';
+    return { ...node, children: node.children.map(child => unescapeCodePipes(child, code)) };
+  }
+
+  function tableCellContent(parts) {
+    return parts.map((part, index) => {
+      if (typeof part !== 'string') return unescapeCodePipes(part);
+      let text = part;
+      if (index === 0) text = text.trimStart();
+      if (index === parts.length - 1) text = text.trimEnd();
+      return text;
+    }).filter(part => part !== '');
+  }
+
   function attributesOf(element) {
     return Object.fromEntries([...element.attributes].map(({ name, value }) => [name, value]));
   }
@@ -192,6 +267,7 @@ globalThis.ReplyPressCapture = (() => {
     const styles = [];
     const styleIds = new Map();
     const images = [];
+    const tableCandidates = [];
     const bounds = sources.map(source => source.getBoundingClientRect())
       .reduce((widest, current) => current.width > widest.width ? current : widest);
 
@@ -222,6 +298,15 @@ globalThis.ReplyPressCapture = (() => {
       }
     }
 
+    function registerStyle(style) {
+      const key = JSON.stringify(style);
+      if (!styleIds.has(key)) {
+        styleIds.set(key, styles.length);
+        styles.push(style);
+      }
+      return styleIds.get(key);
+    }
+
     function styled(node, tag, children, attrs = {}, inSvg = false) {
       const computed = getComputedStyle(node);
       const style = model.safeStyle(name => computed.getPropertyValue(name), inSvg, location.href);
@@ -243,12 +328,7 @@ globalThis.ReplyPressCapture = (() => {
           style['grid-template-columns'] = columns.map(value => 'minmax(0, ' + value.replace('px', 'fr') + ')').join(' ');
         }
       }
-      const key = JSON.stringify(style);
-      if (!styleIds.has(key)) {
-        styleIds.set(key, styles.length);
-        styles.push(style);
-      }
-      const block = { ...makeElement(tag, children, attrs), style: styleIds.get(key) };
+      const block = { ...makeElement(tag, children, attrs), style: registerStyle(style) };
       if (tag === 'div') {
         if (node.matches('[data-d-component="divider"]')) {
           block.layout = 'divider';
@@ -263,6 +343,38 @@ globalThis.ReplyPressCapture = (() => {
         }
       }
       return block;
+    }
+
+    function restorePipeTable(paragraph, depth) {
+      const table = parsePipeTable(paragraph.children);
+      if (!table) return;
+      const { rows, alignments } = table;
+      const parts = rows.flat(2);
+      const replaced = paragraph.children.filter(node => typeof node === 'string' || node.tag === 'br').length;
+      const textNodes = parts.filter(part => typeof part === 'string').length;
+      const added = 2 + rows.length * (alignments.length + 1) + textNodes - replaced;
+      const fitsDepth = (node, level) => level <= model.limits.depth
+        && (typeof node === 'string' || node.children.every(child => fitsDepth(child, level + 1)));
+      // 加入表头和单元格会增加节点和嵌套层数，超出原有导出容量时保留段落。
+      if (visited + added > model.limits.nodes || depth + 3 > model.limits.depth
+          || !parts.every(part => fitsDepth(part, depth + 4))) return;
+
+      const columnStyles = alignments.map(alignment => alignment ? registerStyle({ 'text-align': alignment }) : null);
+      function makeRow(cells, tag) {
+        return makeElement('tr', cells.map((cell, column) => {
+          const node = makeElement(tag, tableCellContent(cell), tag === 'th' ? { scope: 'col' } : {});
+          if (columnStyles[column] !== null) node.style = columnStyles[column];
+          return node;
+        }));
+      }
+      const [header, ...body] = rows;
+      paragraph.tag = 'table';
+      paragraph.children = [
+        makeElement('thead', [makeRow(header, 'th')]),
+        makeElement('tbody', body.map(cells => makeRow(cells, 'td')))
+      ];
+      delete paragraph.style;
+      visited += added;
     }
 
     function visit(depth) {
@@ -352,11 +464,16 @@ globalThis.ReplyPressCapture = (() => {
 
       const children = [...node.childNodes].flatMap(child => read(child, depth + 1, inCode || tag === 'pre' || tag === 'code'));
       if (!model.htmlTags.has(tag)) return children;
-      return [styled(node, tag, children, model.safeAttributes(tag, attributesOf(node), false, location.href))];
+      const block = styled(node, tag, children, model.safeAttributes(tag, attributesOf(node), false, location.href));
+      if (tag === 'p' && !inCode && typeof children[0] === 'string' && /^\s*\|/.test(children[0])) {
+        tableCandidates.push({ paragraph: block, depth });
+      }
+      return [block];
     }
 
     const blocks = sources.flatMap(source => read(source, 0));
     if (!blocks.length) throw Error('这条回答没有可打印的内容。');
+    for (const { paragraph, depth } of tableCandidates) restorePipeTable(paragraph, depth);
     const lang = document.documentElement.lang.slice(0, 40);
     const width = Math.round(bounds.width);
     const snapshot = {
