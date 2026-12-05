@@ -204,6 +204,14 @@ globalThis.ReplyPressDocument = (() => {
       && new TextEncoder().encode(JSON.stringify(snapshot)).byteLength <= limits.message;
   }
 
+  /**
+   * 在打印页重建可搜索的回答内容。节点可带采集端写入的 illustrationHeading 标记，
+   * 缺少该标记时沿用原标签的语义。
+   * @param {Document} doc 用于创建节点的打印页文档。
+   * @param {Array<string|object>} blocks 回答快照中的文本和元素节点。
+   * @param {object[]} styles 快照按索引引用的样式表。
+   * @returns {DocumentFragment} 可以一次性加入预览页的回答内容。
+   */
   function render(doc, blocks, styles = []) {
     const fragment = doc.createDocumentFragment();
     const checkedStyles = new Map();
@@ -234,6 +242,8 @@ globalThis.ReplyPressDocument = (() => {
       const element = ns ? doc.createElementNS(ns, tag) : doc.createElement(tag);
       if (tag === 'img') element.referrerPolicy = 'no-referrer';
       for (const [name, value] of Object.entries(attrs)) element.setAttribute(name, value);
+      // Chromium 依据语义标题生成 PDF 书签。改用段落角色可保留标签的排版、文字和行内链接。
+      if (node.illustrationHeading === true && /^h[1-6]$/.test(tag)) element.setAttribute('role', 'paragraph');
       if (Number.isInteger(node.style) && node.style >= 0 && styles[node.style]) {
         const key = (inSvg ? 'svg:' : 'html:') + node.style;
         if (!checkedStyles.has(key)) {

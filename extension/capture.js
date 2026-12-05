@@ -14,7 +14,38 @@ globalThis.ReplyPressCapture = (() => {
     'iframe', 'object', 'embed', 'canvas', 'video', 'audio'
   ].join(',');
   const mathWrapper = '.katex-display,.katex,mjx-container';
+  const headingTag = /^h[1-6]$/;
+  const illustrationContainers = 'figure,figcaption,canvas,[role="img"],[role="graphics-document"],[data-chatgpt-mermaid-preview]';
+  const illustrationComponents = new Set(['card', 'box', 'row', 'grid', 'grid-item', 'table']);
+  const svgDiagramBox = 'div[data-d-component="box"]';
   const lineBreaks = /^(?:blockquote|caption|dd|div|dt|figcaption|figure|h[1-6]|li|p|pre|tr)$/;
+
+  function isSvgDiagramBox(element) {
+    return element.matches(svgDiagramBox)
+      && Boolean(element.querySelector(':scope > img[data-d-component="svg"], :scope > svg[data-d-component="svg"]'));
+  }
+
+  /**
+   * 参考 ReplyOutline，按原网页中的容器识别图名、图例和读数。富文本组件只检查到最近的
+   * 回答根节点为止，普通 div 和 section 内的章节仍由原标签确定层级。
+   * @param {HTMLElement} element 捕获前的 H1–H6 元素，此时还能读取原页面的角色和组件属性。
+   * @returns {boolean} 为真时在快照中标记该节点，供打印页改用段落语义。
+   */
+  function isIllustrationHeading(element) {
+    if (element.closest(illustrationContainers)) return true;
+    const response = element.closest('[data-dil-response]');
+    if (response) {
+      for (let node = element; node !== response; node = node.parentElement) {
+        if (illustrationComponents.has(node.getAttribute('data-d-component'))) return true;
+      }
+      return false;
+    }
+    // 没有富文本回答根节点时，沿用打印布局的识别条件查找独立 SVG 图框。
+    for (let box = element.closest(svgDiagramBox); box; box = box.parentElement?.closest(svgDiagramBox)) {
+      if (isSvgDiagramBox(box)) return true;
+    }
+    return false;
+  }
 
   function hasVisibleBox(element) {
     if (!element) return false;
@@ -228,7 +259,7 @@ globalThis.ReplyPressCapture = (() => {
   function firstHeading(blocks) {
     for (const node of blocks) {
       if (typeof node === 'string') continue;
-      if (/^h[1-6]$/.test(node.tag) && modelText(node).trim()) return node;
+      if (headingTag.test(node.tag) && modelText(node).trim()) return node;
       const nested = firstHeading(node.children);
       if (nested) return nested;
     }
@@ -337,8 +368,7 @@ globalThis.ReplyPressCapture = (() => {
         } else if (node.hasAttribute('data-markdown-copy') && node.parentElement?.hasAttribute('data-code-block')) {
           block.layout = 'code-header';
           block.headerHeight = Number.parseFloat(computed.height);
-        } else if (node.matches('[data-d-component="box"]')
-            && node.querySelector(':scope > img[data-d-component="svg"], :scope > svg[data-d-component="svg"]')) {
+        } else if (isSvgDiagramBox(node)) {
           block.layout = 'diagram';
         }
       }
@@ -465,6 +495,7 @@ globalThis.ReplyPressCapture = (() => {
       const children = [...node.childNodes].flatMap(child => read(child, depth + 1, inCode || tag === 'pre' || tag === 'code'));
       if (!model.htmlTags.has(tag)) return children;
       const block = styled(node, tag, children, model.safeAttributes(tag, attributesOf(node), false, location.href));
+      if (headingTag.test(tag) && isIllustrationHeading(node)) block.illustrationHeading = true;
       if (tag === 'p' && !inCode && typeof children[0] === 'string' && /^\s*\|/.test(children[0])) {
         tableCandidates.push({ paragraph: block, depth });
       }

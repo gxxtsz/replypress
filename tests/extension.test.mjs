@@ -153,6 +153,96 @@ test('保存所选回答为单页 PDF，保留两层书签、完整正文和链�
   }
 });
 
+test('图表标题不生成 PDF 书签，正文标题层级和图中文字完整保留', { timeout: 30000 }, async () => {
+  const chat = await openChat();
+  let print;
+  try {
+    await chat.locator('#second .markdown').evaluate(body => {
+      document.querySelector('#second figure').remove();
+      body.innerHTML = `
+        <div data-dil-response data-d-component="box">
+          <h1 data-d-component="title">指针与内存</h1>
+          <div data-d-component="card">
+            <h3 data-d-component="title" style="font-size:26px;font-weight:600">交互式寄存器</h3>
+            <div data-d-component="row"><h1 data-d-component="title">寄存器 0xA5</h1></div>
+            <div data-d-component="grid"><div data-d-component="grid-item">
+              <h2 data-d-component="title">读数 78</h2>
+            </div></div>
+          </div>
+          <div data-d-component="box"><h3>整数内存表示</h3></div>
+          <div data-d-component="table"><h3>寄存器数据表</h3></div>
+          <section><div><h2 data-d-component="title">20</h2></div></section>
+          <svg data-d-component="svg" width="200" height="26"><text x="2" y="20">ROOT_SVG_LABEL</text></svg>
+        </div>
+        <figure><figcaption><h1>字节布局图</h1></figcaption></figure>
+        <div role="img"><h1>访问区域图</h1></div>
+        <div role="graphics-document"><h1><a href="https://example.com/chart-legend">偏移量分布</a></h1></div>
+        <div data-chatgpt-mermaid-preview>
+          <h1>指针流程图</h1>
+          <svg role="img" width="200" height="26"><text x="2" y="20">MERMAID_LABEL</text></svg>
+        </div>
+        <div data-d-component="box">
+          <h1>向量位移图</h1>
+          <svg data-d-component="svg" width="200" height="26"><text x="2" y="20">VECTOR_LABEL</text></svg>
+        </div>
+        <div data-d-component="box"><h2>指针示意</h2></div>
+        <h2><code>0x1004</code></h2>`;
+    });
+    print = await openPrint(chat.locator('#second ' + control));
+    const chartTitle = print.locator('#answer').getByText('交互式寄存器', { exact: true });
+    assert.deepEqual(await chartTitle.evaluate(node => {
+      const { fontSize, fontWeight } = getComputedStyle(node);
+      return [fontSize, fontWeight];
+    }), ['26px', '600']);
+
+    const loading = await savePdf(print, '指针与内存.pdf');
+    try {
+      const pdf = await loading.promise;
+      assert.deepEqual(outlineTitles(await pdf.getOutline()), [
+        ['指针与内存', [['20', []], ['指针示意', []], ['0x1004', []]]]
+      ]);
+      const page = await pdf.getPage(1);
+      const text = (await page.getTextContent()).items.map(item => item.str || '').join('');
+      for (const label of ['交互式寄存器', '寄存器 0xA5', '读数 78', '整数内存表示', '寄存器数据表',
+        'ROOT_SVG_LABEL', '字节布局图', '访问区域图', '偏移量分布', '指针流程图', 'MERMAID_LABEL', '向量位移图', 'VECTOR_LABEL']) {
+        assert.ok(text.includes(label), 'PDF 应保留图中文字 ' + label);
+      }
+      const links = (await page.getAnnotations()).map(item => item.url);
+      assert.ok(links.includes('https://example.com/chart-legend'), 'PDF 应保留图题中的链接');
+    } finally {
+      await loading.destroy();
+    }
+  } finally {
+    await print?.close();
+    await chat.close();
+  }
+});
+
+test('纯图表回答生成的 PDF 没有书签，读数仍可搜索', { timeout: 30000 }, async () => {
+  const chat = await openChat();
+  let print;
+  try {
+    await chat.locator('#first .markdown').evaluate(body => {
+      body.innerHTML = '<div data-dil-response><div data-d-component="card"><h2>传感器趋势</h2>' +
+        '<div data-d-component="row"><h1>当前读数 42</h1></div></div></div>';
+    });
+    print = await openPrint(chat.locator('#first ' + control));
+    const loading = await savePdf(print, '传感器趋势.pdf');
+    try {
+      const pdf = await loading.promise;
+      assert.deepEqual(outlineTitles(await pdf.getOutline()), []);
+      const page = await pdf.getPage(1);
+      const text = (await page.getTextContent()).items.map(item => item.str || '').join('');
+      assert.match(text, /传感器趋势.*当前读数 42/);
+    } finally {
+      await loading.destroy();
+    }
+  } finally {
+    await print?.close();
+    await chat.close();
+  }
+});
+
 test('导出表格里带点状下划线的术语，保留可搜索的单元格文字', { timeout: 30000 }, async () => {
   const chat = await openChat();
   let print;
